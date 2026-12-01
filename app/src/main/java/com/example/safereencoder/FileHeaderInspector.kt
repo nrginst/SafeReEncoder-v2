@@ -17,11 +17,18 @@ data class VideoMetadata(
     val durationMs: Long = 0L,
     val width: Int = 0,
     val height: Int = 0,
+    val fps: Double = 0.0,
     val originalTotalBitrateBps: Long = 0L,
     val hasVideo: Boolean = false,
     val hasAudio: Boolean = false,
     val videoMime: String? = null,
     val audioMime: String? = null
+)
+
+data class OutputVideoStats(
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Double = 0.0
 )
 
 data class HeaderInspectionResult(
@@ -35,6 +42,7 @@ data class HeaderInspectionResult(
 )
 
 enum class EstimateBadge {
+    LOSSLESS,
     OPTIMAL,
     BLOAT_WARNING,
     QUALITY_LOSS_WARNING,
@@ -83,7 +91,6 @@ object FileHeaderInspector {
         val slice = header.copyOf(bytesRead)
         val hexPreview = slice.joinToString(" ") { "%02X".format(it) }
 
-        // 1. 실행 파일 및 압축(APK) 위장 시그니처 탐지 (탐지 시 메타데이터 추출조차 수행하지 않음)
         if (bytesRead >= 2 && slice[0] == 0x4D.toByte() && slice[1] == 0x5A.toByte()) {
             return HeaderInspectionResult(
                 fileName, fileSize, "Windows 실행 파일 (PE / EXE / DLL)", hexPreview,
@@ -117,7 +124,6 @@ object FileHeaderInspector {
             )
         }
 
-        // 2. 정상 동영상 컨테이너 시그니처 확인
         val isMp4Mov = bytesRead >= 8 &&
             slice[4] == 0x66.toByte() && slice[5] == 0x74.toByte() &&
             slice[6] == 0x79.toByte() && slice[7] == 0x70.toByte()
@@ -142,15 +148,21 @@ object FileHeaderInspector {
             else -> HeaderInspectionResult(
                 fileName, fileSize, "비표준 컨테이너 또는 손상된 헤더", hexPreview,
                 HeaderRiskLevel.UNKNOWN,
-                "표준 동영상 헤더와 다르지만 재인코딩 시도는 가능합니다.",
+                "표준 동영상 헤더와 다르지만 재조립/재인코딩 시도는 가능합니다.",
                 metadata
             )
         }
     }
 
-    /**
-     * 영상 프레임을 디코딩하거나 썸네일을 만들지 않고 컨테이너 트랙 정보만 안전하게 읽습니다.
-     */
+    fun inspectOutputStats(context: Context, uri: Uri): OutputVideoStats {
+        val meta = extractMetadataSafely(context, uri, -1L)
+        return OutputVideoStats(
+            width = meta.width,
+            height = meta.height,
+            fps = meta.fps
+        )
+    }
+
     private fun extractMetadataSafely(context: Context, uri: Uri, fileSizeBytes: Long): VideoMetadata {
         val extractor = MediaExtractor()
         return try {
@@ -158,11 +170,13 @@ object FileHeaderInspector {
             var durationUs = 0L
             var width = 0
             var height = 0
+            var fps = 0.0
             var hasVideo = false
             var hasAudio = false
             var videoMime: String? = null
             var audioMime: String? = null
             var trackBitrateSum = 0L
+            var videoTrackIndex = -1
 
             for (i in 0 until extractor.trackCount) {
                 val format = extractor.getTrackFormat(i)
@@ -179,6 +193,7 @@ object FileHeaderInspector {
 
                 if (mime.startsWith("video/") && !hasVideo) {
                     hasVideo = true
+                    videoTrackIndex = i
                     videoMime = mime
                     if (format.containsKey(MediaFormat.KEY_WIDTH)) {
                         width = format.getInteger(MediaFormat.KEY_WIDTH)
@@ -186,10 +201,16 @@ object FileHeaderInspector {
                     if (format.containsKey(MediaFormat.KEY_HEIGHT)) {
                         height = format.getInteger(MediaFormat.KEY_HEIGHT)
                     }
+                    fps = readFrameRateFromFormat(format)
                 } else if (mime.startsWith("audio/") && !hasAudio) {
                     hasAudio = true
                     audioMime = mime
                 }
+            }
+
+            // 헤더에 프레임 수 키가 없으면 앞부분 샘플 타임스탬프 간격으로 실제 FPS 산출
+            if (fps <= 0.0 && videoTrackIndex >= 0) {
+                fps = estimateFpsFromSamples(extractor, videoTrackIndex)
             }
 
             val durationMs = durationUs / 1000L
@@ -203,6 +224,7 @@ object FileHeaderInspector {
                 durationMs = durationMs,
                 width = width,
                 height = height,
+                fps = fps,
                 originalTotalBitrateBps = computedTotalBitrate,
                 hasVideo = hasVideo,
                 hasAudio = hasAudio,
@@ -219,42 +241,94 @@ object FileHeaderInspector {
         }
     }
 
-    /**
-     * 선택한 코덱과 프리셋을 기준으로 목표 비디오 비트레이트 및 예상 출력 용량을 계산합니다.
-     */
+    private fun readFrameRateFromFormat(format: MediaFormat): Double {
+        if (!format.containsKey(MediaFormat.KEY_FRAME_RATE)) return 0.0
+        return try {
+            format.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble()
+        } catch (_: Exception) {
+            try {
+                format.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble()
+            } catch (_: Exception) {
+                0.0
+            }
+        }
+    }
+
+    private fun estimateFpsFromSamples(extractor: MediaExtractor, videoTrackIndex: Int): Double {
+        return try {
+            extractor.selectTrack(videoTrackIndex)
+            val timestamps = ArrayList<Long>(65)
+            var count = 0
+            while (count < 65) {
+                val ts = extractor.sampleTime
+                if (ts < 0L) break
+                timestamps.add(ts)
+                count++
+                if (!extractor.advance()) break
+            }
+            extractor.unselectTrack(videoTrackIndex)
+            if (timestamps.size < 5) return 0.0
+            timestamps.sort()
+            val spanUs = timestamps.last() - timestamps.first()
+            if (spanUs <= 0L) return 0.0
+            ((timestamps.size - 1) * 1_000_000.0) / spanUs.toDouble()
+        } catch (_: Exception) {
+            0.0
+        }
+    }
+
     fun estimateOutput(
         inspection: HeaderInspectionResult,
+        processingMode: ProcessingMode,
         codec: OutputVideoCodec,
         preset: QualityPreset
     ): SizeEstimate {
         val meta = inspection.metadata
-        val audioBitrateBps = if (meta.hasAudio) 128_000L else 0L
+
+        if (processingMode == ProcessingMode.LOSSLESS_REMUX) {
+            val origBytes = if (inspection.fileSizeBytes > 0L) inspection.fileSizeBytes else null
+            return SizeEstimate(
+                targetVideoBitrateBps = meta.originalTotalBitrateBps.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+                estimatedBytes = origBytes,
+                diffPercent = if (origBytes != null) 0.0 else null,
+                badge = EstimateBadge.LOSSLESS,
+                summaryText = "화질 손실 0% · 원본 스트림 무손실 재조립 (용량 동일)"
+            )
+        }
+
+        val audioBitrateBps = if (meta.hasAudio) 160_000L else 0L
         val originalVideoBitrate = (meta.originalTotalBitrateBps - audioBitrateBps).coerceAtLeast(0L)
 
-        // H.265는 동일 화질에서 H.264 대비 약 70% 비트레이트 효율을 가짐
-        val codecFactor = if (codec == OutputVideoCodec.H265) 0.72 else 1.0
+        val srcMime = meta.videoMime?.lowercase() ?: ""
+        val isModernSource = srcMime.contains("hevc") || srcMime.contains("vp9") || srcMime.contains("av01")
+        val codecFactor = when {
+            codec == OutputVideoCodec.H265 && !isModernSource -> 0.78
+            codec == OutputVideoCodec.H264 && isModernSource -> 1.35
+            else -> 1.0
+        }
+
+        val pixels = meta.width.toLong() * meta.height.toLong()
+        val resolutionFloorBps = when {
+            pixels >= 3840L * 2160L -> 18_000_000L
+            pixels >= 1920L * 1080L -> 8_000_000L
+            pixels >= 1280L * 720L -> 4_500_000L
+            pixels > 0L -> 2_200_000L
+            else -> 8_000_000L
+        }
 
         val targetVideoBitrateLong = if (preset.fixedBitrateBps != null) {
             preset.fixedBitrateBps.toLong()
         } else {
             val base = if (originalVideoBitrate > 0L) {
-                (originalVideoBitrate * preset.relativeRatio * codecFactor).roundToLong()
+                val scaled = (originalVideoBitrate * preset.relativeRatio * codecFactor).roundToLong()
+                if (preset.relativeRatio >= 1.0) maxOf(scaled, resolutionFloorBps) else scaled
             } else {
-                // 원본 비트레이트를 알 수 없는 경우 해상도 기준 합리적 기본값 산출
-                val pixels = meta.width.toLong() * meta.height.toLong()
-                val fallback = when {
-                    pixels >= 3840L * 2160L -> 16_000_000L
-                    pixels >= 1920L * 1080L -> 6_500_000L
-                    pixels >= 1280L * 720L -> 3_500_000L
-                    pixels > 0L -> 1_800_000L
-                    else -> 5_000_000L
-                }
-                (fallback * preset.relativeRatio * codecFactor).roundToLong()
+                (resolutionFloorBps * preset.relativeRatio * codecFactor).roundToLong()
             }
-            base.coerceIn(500_000L, 25_000_000L)
+            base.coerceIn(1_500_000L, 35_000_000L)
         }
 
-        val targetVideoBitrateInt = targetVideoBitrateLong.coerceIn(500_000L, 30_000_000L).toInt()
+        val targetVideoBitrateInt = targetVideoBitrateLong.coerceIn(1_500_000L, 40_000_000L).toInt()
 
         if (meta.durationMs <= 0L) {
             return SizeEstimate(
@@ -267,7 +341,6 @@ object FileHeaderInspector {
         }
 
         val totalTargetBps = targetVideoBitrateInt.toLong() + audioBitrateBps
-        // MP4 컨테이너 오버헤드 약 2% 반영
         val estimatedBytes = ((totalTargetBps * (meta.durationMs / 1000.0)) / 8.0 * 1.02).roundToLong()
         val diffPercent = if (inspection.fileSizeBytes > 0L) {
             ((estimatedBytes - inspection.fileSizeBytes).toDouble() / inspection.fileSizeBytes.toDouble()) * 100.0
@@ -277,11 +350,11 @@ object FileHeaderInspector {
 
         val (badge, summary) = when {
             diffPercent == null -> EstimateBadge.UNKNOWN to "예상 용량 산출 완료"
-            diffPercent > 20.0 -> EstimateBadge.BLOAT_WARNING to "용량 뻥튀기 주의 (+${"%.0f".format(diffPercent)}%) · 원본 수준 유지 권장"
-            diffPercent < -35.0 -> EstimateBadge.QUALITY_LOSS_WARNING to "화질 손실 가능 (${"%.0f".format(diffPercent)}%)"
+            diffPercent > 35.0 -> EstimateBadge.BLOAT_WARNING to "용량 증가 (+${"%.0f".format(diffPercent)}%) · 화질 보존 우선"
+            diffPercent < -30.0 -> EstimateBadge.QUALITY_LOSS_WARNING to "화질 손실 가능 (${"%.0f".format(diffPercent)}%)"
             else -> {
                 val sign = if (diffPercent >= 0) "+" else ""
-                EstimateBadge.OPTIMAL to "저손실·적정 용량 ($sign${"%.0f".format(diffPercent)}%)"
+                EstimateBadge.OPTIMAL to "고화질·적정 용량 ($sign${"%.0f".format(diffPercent)}%)"
             }
         }
 
